@@ -26,6 +26,8 @@ MAX_CHUNK_SEC = 12.0
 SILENCE_TAIL_SEC = 0.6
 SILENCE_RMS = 0.003
 PAUSE_RATIO = 0.12  # relative to the chunk's 75th-percentile level
+PARTIAL_SEC = 0.8
+CUT_SEARCH_SEC = 3.0  # at MAX_CHUNK_SEC, cut at the quietest block within this window
 
 MODELS = ["tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"]
 LOOPBACK_SUFFIX = " [Loopback]"
@@ -85,9 +87,19 @@ def quiet_hf_hub():
         pass
 
 
+_dll_dirs = None
+
+
 def add_nvidia_dll_dirs():
     # pip's nvidia-cublas-cu12 / nvidia-cudnn-cu12 put their DLLs in site-packages/nvidia/*/bin,
     # which Windows doesn't search on its own.
+    global _dll_dirs
+    if _dll_dirs is None:
+        _dll_dirs = _register_nvidia_dll_dirs()
+    return _dll_dirs
+
+
+def _register_nvidia_dll_dirs():
     if not sys.platform.startswith("win"):
         return []
     import glob
@@ -112,6 +124,16 @@ def add_nvidia_dll_dirs():
     return found
 
 
+def language_error(language):
+    if language is None:
+        return None
+    from faster_whisper.tokenizer import _LANGUAGE_CODES
+    if language in _LANGUAGE_CODES:
+        return None
+    return (f"'{language}' is not a language code Whisper knows. Use a code such as "
+            "en, es, de, fr or ja, or leave Language blank to detect it automatically.")
+
+
 GPU_HELP = ("GPU mode could not start. Close the app and run 'Start Live Transcriber.bat' "
             "again so it can install the NVIDIA libraries, and make sure your NVIDIA driver "
             "is up to date. You can untick NVIDIA GPU to keep using the CPU meanwhile.")
@@ -127,8 +149,8 @@ def load_model(model_name, use_gpu):
     return WhisperModel(model_name, device="cpu", compute_type="int8")
 
 
-def transcribe(model, audio, language, prompt=None):
-    segments, _ = model.transcribe(audio, language=language, beam_size=5, vad_filter=True,
+def transcribe(model, audio, language, prompt=None, beam_size=5):
+    segments, _ = model.transcribe(audio, language=language, beam_size=beam_size, vad_filter=True,
                                    condition_on_previous_text=False, initial_prompt=prompt)
     return " ".join(s.text.strip() for s in segments).strip()
 
@@ -181,7 +203,7 @@ class LoopbackStream:
     def __init__(self, pyaudio, p, info):
         self.rate = int(info["defaultSampleRate"])
         self.channels = max(1, int(info["maxInputChannels"]))
-        self.block = int(self.rate * BLOCK_SEC)
+        self.block = round(self.rate * BLOCK_SEC)
         self.q = queue.Queue()
         self.pending = np.zeros(0, dtype=np.float32)
         self._continue = pyaudio.paContinue
@@ -237,20 +259,26 @@ def capture_loop(pyaudio, device_name, stop_event, chunk_q, session_start, ui_q)
 
 
 def _segment(stream, stop_event, chunk_q, session_start, ui_q):
-    tail_blocks = max(1, int(SILENCE_TAIL_SEC / BLOCK_SEC))
+    tail_blocks = max(1, round(SILENCE_TAIL_SEC / BLOCK_SEC))
+    partial_blocks = max(1, round(PARTIAL_SEC / BLOCK_SEC))
+    search_blocks = max(1, round(CUT_SEARCH_SEC / BLOCK_SEC))
     buf, levels = [], []
     chunk_t0 = None
+    since_partial = 0
     peak_since_log, last_log = 0.0, time.monotonic()
 
-    def flush():
-        nonlocal buf, levels, chunk_t0
-        if buf:
-            audio = np.concatenate(buf)
+    def flush(n=None):
+        nonlocal buf, levels, chunk_t0, since_partial
+        n = len(buf) if n is None else n
+        if n:
+            audio = np.concatenate(buf[:n])
             if rms(audio) >= SILENCE_RMS:
-                chunk_q.put((chunk_t0, to_16k(audio, stream.rate)))
+                chunk_q.put(("final", chunk_t0, to_16k(audio, stream.rate)))
                 ui_q.put(("chunk", None))
                 log.info("Chunk sent: %.1f s, level %.3f", len(audio) / stream.rate, rms(audio))
-        buf, levels, chunk_t0 = [], [], None
+        buf, levels = buf[n:], levels[n:]
+        chunk_t0 = chunk_t0 + n * BLOCK_SEC if buf else None
+        since_partial = 0
 
     try:
         while not stop_event.is_set():
@@ -271,10 +299,20 @@ def _segment(stream, stop_event, chunk_q, session_start, ui_q):
             # Relative threshold so background noise under speech still allows a cut.
             quiet_level = max(SILENCE_RMS, PAUSE_RATIO * float(np.percentile(levels, 75)))
             quiet_tail = all(l < quiet_level for l in levels[-tail_blocks:])
-            if secs >= MAX_CHUNK_SEC or (secs >= MIN_CHUNK_SEC and quiet_tail):
+            if secs >= MAX_CHUNK_SEC:
+                window = levels[-search_blocks:]
+                flush(len(levels) - len(window) + int(np.argmin(window)) + 1)
+            elif secs >= MIN_CHUNK_SEC and quiet_tail:
                 flush()
             elif secs >= SILENCE_TAIL_SEC * 2 and all(l < SILENCE_RMS for l in levels):
                 buf, levels, chunk_t0 = [], [], None
+            else:
+                since_partial += 1
+                if since_partial >= partial_blocks and chunk_q.empty():
+                    since_partial = 0
+                    audio = np.concatenate(buf)
+                    if rms(audio) >= SILENCE_RMS:
+                        chunk_q.put(("partial", chunk_t0, to_16k(audio, stream.rate)))
     finally:
         flush()
 
@@ -311,6 +349,17 @@ class AudioThread(threading.Thread):
 
 
 def transcribe_loop(model, chunk_q, stop_event, language, ui_q):
+    try:
+        _transcribe_chunks(model, chunk_q, stop_event, language, ui_q)
+    except Exception as e:
+        log.error("Transcription failed:\n%s", traceback.format_exc())
+        ui_q.put(("error", f"Transcription failed: {type(e).__name__}: {e}"))
+    finally:
+        stop_event.set()  # capture must not outlive the transcriber
+        ui_q.put(("stopped", None))
+
+
+def _transcribe_chunks(model, chunk_q, stop_event, language, ui_q):
     prompt = None
     stop_seen_at = None
     while True:
@@ -321,19 +370,20 @@ def transcribe_loop(model, chunk_q, stop_event, language, ui_q):
                 stop_seen_at = stop_seen_at or time.time()
                 if time.time() - stop_seen_at > 5:
                     log.warning("Capture did not finish within 5 s of Stop")
-                    break
+                    return
             continue
         if item is None:
-            break
+            return
 
-        t0, audio = item
+        kind, t0, audio = item
+        if kind == "partial":
+            if stop_event.is_set() or not chunk_q.empty():
+                continue  # stale: newer audio is already waiting
+            ui_q.put(("partial", (t0, transcribe(model, audio, language, prompt, beam_size=1))))
+            continue
+
         started = time.monotonic()
-        try:
-            text = transcribe(model, audio, language, prompt)
-        except Exception as e:
-            log.error("Transcription failed:\n%s", traceback.format_exc())
-            ui_q.put(("error", f"Transcription failed: {type(e).__name__}: {e}"))
-            break
+        text = transcribe(model, audio, language, prompt)
         took = time.monotonic() - started
         log.info("Transcribed %.1f s of audio in %.1f s: %d characters",
                  len(audio) / WHISPER_RATE, took, len(text))
@@ -345,7 +395,6 @@ def transcribe_loop(model, chunk_q, stop_event, language, ui_q):
         if backlog >= 3:
             ui_q.put(("status", f"Running behind by {backlog} chunks. "
                                 "A smaller model will keep up better."))
-    ui_q.put(("stopped", None))
 
 
 def run_app():
@@ -413,6 +462,8 @@ def run_app():
             self.text.pack(fill="both", expand=True, padx=8)
             self.text.configure(state="disabled")
             self.text.tag_configure("time", foreground="#888888")
+            self.text.tag_configure("partial", foreground="#888888",
+                                    font=("Segoe UI", 11, "italic"))
 
             bottom = ttk.Frame(root, padding=(8, 4))
             bottom.pack(fill="x")
@@ -470,14 +521,20 @@ def run_app():
             self.status.set("Loading model. The first time, it downloads, which can take a few minutes.")
             chosen = self.device_var.get()
             device = chosen if chosen in self.device_names else None
+            language = self.lang_var.get().strip().lower()
             settings = (self.model_var.get(), self.gpu_var.get(),
-                        self.lang_var.get().strip().lower() or None, device)
+                        None if language in ("", "auto") else language, device)
             log.info("Start: model=%s gpu=%s language=%s device=%s", *settings)
             threading.Thread(target=self.load_and_run, args=settings, daemon=True,
                              name="model").start()
 
         def load_and_run(self, model_name, use_gpu, language, device):
             key = (model_name, use_gpu)
+            error = language_error(language)
+            if error:
+                self.ui_q.put(("error", error))
+                self.ui_q.put(("stopped", None))
+                return
             try:
                 if self.model is None or self.model_key != key:
                     self.model, self.model_key = None, None
@@ -552,9 +609,24 @@ def run_app():
             log.error("Window error:\n%s", "".join(traceback.format_exception(exc, val, tb)))
             self.status.set(f"Error: {val} (details in the log file)")
 
+        def clear_partial(self):
+            ranges = self.text.tag_ranges("partial")
+            if ranges:
+                self.text.delete(ranges[0], ranges[-1])
+
+        def show_partial(self, t0, text):
+            self.text.configure(state="normal")
+            self.clear_partial()
+            if text:
+                stamp = time.strftime("%H:%M:%S", time.gmtime(t0))
+                self.text.insert("end", f"[{stamp}] {text}\n", "partial")
+                self.text.see("end")
+            self.text.configure(state="disabled")
+
         def add_line(self, t0, text):
             stamp = time.strftime("%H:%M:%S", time.gmtime(t0))
             self.text.configure(state="normal")
+            self.clear_partial()
             self.text.insert("end", f"[{stamp}] ", "time")
             self.text.insert("end", text + "\n")
             self.text.see("end")
@@ -576,8 +648,13 @@ def run_app():
             elif kind == "transcribed":
                 self.counts["done" if payload else "empty"] += 1
                 self.update_counter()
+                if not payload:
+                    self.show_partial(0, "")
             elif kind == "text":
                 self.add_line(*payload)
+            elif kind == "partial":
+                if self.running:
+                    self.show_partial(*payload)
             elif kind == "devices":
                 self.show_devices(*payload)
             elif kind == "status":
@@ -590,6 +667,7 @@ def run_app():
                 messagebox.showerror("Live Transcriber", f"{payload}\n\nLog file: {LOG_PATH}")
             elif kind == "stopped":
                 self.running = False
+                self.show_partial(0, "")
                 self.meter["value"] = 0
                 self.set_controls(True)
                 self.start_btn.configure(text="Start", state="normal")
@@ -669,7 +747,7 @@ def run_diagnostics():
             level = rms(audio)
             verdict = "HEARS AUDIO" if level >= SILENCE_RMS else "silent"
             say(f"  {verdict:12} level {level:.4f}  {name}")
-            results.append((level, name, audio, stream.rate))
+            results.append((level, name))
         except Exception as e:
             say(f"  ERROR        {name}: {type(e).__name__}: {e}")
     hearing = [r for r in results if r[0] >= SILENCE_RMS]
